@@ -1,14 +1,19 @@
 # 命令与判定说明
 
-版本 0.2.1。本文件说明获准之后的只读本地比较，判定方式与 0.2.0 相同。不需要本项目的 prototype、lab、数据库或任何其他 Skill。
+版本 0.3.0-beta.1。独立检查器只读；不需要 prototype、lab、数据库或任何其他 Skill。
 
-## 与用时检查的关系
+## 默认公开检查
 
-用时检查和可选 Routine 默认只查公开 GitHub 或 SkillHub，不运行本脚本，因为本脚本会读取你传入的本地目录。只有用户在本次会话明确允许比较本地安装时才运行下面的命令。未读取本地时，不得声称「本地已是最新」。
+默认使用 `--public-only`，不传本机目录。读取脚本、创建受预算约束的来源临时目录不等于读取用户安装目录；本模式不调用 read_local。
 
-来源必须已经确认：Skill 正文、已知安装记录，或用户本轮给出的原来源 URL / SkillHub slug。否则不要联网猜测同名仓库，结论写「来源未确认，跳过版本判断」。
+```text
+python scripts/check_updates.py --public-only --repo <已确认的公开仓库URL> --subdir <已确认子目录> --source-confirmed --format json
+python scripts/check_updates.py --public-only --skillhub-slug <已确认slug> --source-confirmed --format json
+```
 
-脚本不调度 Routine、不注册钩子、不代为安装或覆盖。用时检查不是平台钩子，规则见 [SKILL.md](../SKILL.md)。
+参数是说明性占位符，必须用证据核实后替换。GitHub 可附加有证据的 `--baseline` 完整提交；SkillHub 可附加 `--baseline-version`。未获来源确认不联网。首次无基线返回 baseline_unknown（仅建立公开观察），已有基线且内容未变返回 upstream_unchanged，后续内容变化返回 upstream_changed，回退/分叉返回 history_diverged。公开模式的 local_compared=false、本机版本和差异为 null，不能据此认定本机落后。
+
+`--public-only` 与本机目录不能同用。下面是独立的本机比较方式，仅当本次会话明确授权后执行；目录参数不生成任何持久授权。缓存和旧安装路径不能代替当次授权。
 
 ## 运行
 
@@ -66,6 +71,7 @@ python scripts/check_updates.py "<LOCAL_SKILL_DIRECTORY>" --skillhub-slug "<VERI
 
 | status | 含义 |
 | --- | --- |
+| upstream_unchanged | 公开来源相对基线未变；未读取本机安装 |
 | source_unknown | 未确认原来源，未联网 |
 | comparison_only | 主动对比其他来源，不认定为同一 Skill 的新版 |
 | matches_target | 内容与所选目标一致；不反推最初安装来源 |
@@ -85,6 +91,6 @@ python scripts/check_updates.py "<LOCAL_SKILL_DIRECTORY>" --skillhub-slug "<VERI
 
 本版拒绝内部符号链接/Junction、Git 子模块、大小写冲突、超大文件；用户明确选定的根目录兼容链接可解析后只读。单 Skill 上限 2000 文件、单文件20MiB、合计64MiB。Git 获取所选 ref 的历史以核验祖先关系，仓库网络下载量不受上述 Skill 文件限制，大仓库可能较慢；命令超时90秒，失败明确报告。
 
-GitHub 来源仅访问用户明确指定的公开 GitHub HTTPS 仓库；禁用凭据助手与交互登录，不支持私有仓库或其他 Git 托管域名。获取到临时 bare 仓库，不检出、不执行下载内容；临时副本正常退出时清理，异常终止可能留下系统临时文件。SkillHub 范围见上节。脚本没有持久缓存，也不会自己定时运行。可选每日 Routine 是宿主侧约定，见 SKILL.md；它不由本脚本启动，也不能代替用时检查。
+GitHub 来源仅访问用户明确指定的公开 GitHub HTTPS 仓库；禁用凭据助手与交互登录，不支持私有仓库或其他 Git 托管域名。获取到临时 bare 仓库，不检出、不执行下载内容；临时副本正常退出时清理，异常终止可能留下系统临时文件。SkillHub 范围见上节。没有持久缓存，也不提供自动定期检查。
 
 GitHub 版本信息仅报告显式标签、简单顶层 `version` 或缩进式 `metadata.version` 标量，不声称完整版本发现。复杂 YAML 无法可靠解析时显示“版本信息未能可靠识别”，不声称作者没提供。没有识别到声明时，“版本号未提供”也仅限此次检查范围，未枚举全部发布记录或其他文件。SkillHub 使用经核验的公开版本记录。未知版本不能自行编号。所有结论只针对本次快照。

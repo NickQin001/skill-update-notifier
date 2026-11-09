@@ -6,6 +6,7 @@ Unknown response fields are discarded, never logged or included in reports.
 from __future__ import annotations
 
 import hashlib
+import contextvars
 import json
 import re
 import time
@@ -15,6 +16,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 API = "https://api.skillhub.cn/api/v1/skills/"
 MAX_RESPONSE = 2 * 1024 * 1024
+_DEADLINE = contextvars.ContextVar("skillhub_deadline", default=None)
 
 
 class SkillHubError(Exception):
@@ -29,11 +31,26 @@ class NoRedirect(HTTPRedirectHandler):
 def read_json(url):
     if not url.startswith(API):
         raise SkillHubError("SkillHub 请求来源无效")
+    deadline = _DEADLINE.get() or time.monotonic() + 60
     for attempt in range(3):
         try:
-            request = Request(url, headers={"Accept": "application/json", "User-Agent": "skill-update-notifier/0.2.1"})
-            with build_opener(NoRedirect()).open(request, timeout=20) as response:
-                data = response.read(MAX_RESPONSE + 1)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SkillHubError("SkillHub 检查超过整体时间预算")
+            request = Request(url, headers={"Accept": "application/json", "User-Agent": "skill-update-notifier/0.3.0-beta.1"})
+            with build_opener(NoRedirect()).open(request, timeout=min(20, remaining)) as response:
+                chunks, count = [], 0
+                while True:
+                    if time.monotonic() >= deadline:
+                        raise SkillHubError("SkillHub 检查超过整体时间预算")
+                    part = response.read1(min(65536, MAX_RESPONSE + 1 - count))
+                    if not part:
+                        break
+                    count += len(part)
+                    chunks.append(part)
+                    if count > MAX_RESPONSE:
+                        raise SkillHubError("SkillHub 响应超出大小限制；未完成检查")
+                data = b"".join(chunks)
             if len(data) > MAX_RESPONSE:
                 raise SkillHubError("SkillHub 响应超出大小限制；未完成检查")
             value = json.loads(data)
@@ -114,6 +131,14 @@ def unique_record(records, version):
 
 
 def fetch_source(slug, target=None, baseline=None, reader=None):
+    token = _DEADLINE.set(time.monotonic() + 120)
+    try:
+        return _fetch_source(slug, target, baseline, reader)
+    finally:
+        _DEADLINE.reset(token)
+
+
+def _fetch_source(slug, target=None, baseline=None, reader=None):
     reader = reader or read_json
     slug = identifier(slug, "slug")
     if target is not None:
@@ -176,6 +201,14 @@ def delta(left, right):
 
 
 def source_text_diff(snapshot, baseline, reader=None):
+    token = _DEADLINE.set(time.monotonic() + 120)
+    try:
+        return _source_text_diff(snapshot, baseline, reader)
+    finally:
+        _DEADLINE.reset(token)
+
+
+def _source_text_diff(snapshot, baseline, reader=None):
     """At most 10 changed paths; verify returned public text against manifest hashes."""
     import difflib
     reader = reader or read_json

@@ -181,7 +181,8 @@ class SkillHubTests(unittest.TestCase):
         self.assertNotIn("PRIVATE_SENTINEL", str(error.exception))
         for payload in [b"not-json", b"[]", b"x" * (hub.MAX_RESPONSE + 1)]:
             op = MagicMock()
-            op.open.return_value.__enter__.return_value.read.return_value = payload
+            import io
+            op.open.return_value.__enter__.return_value = io.BytesIO(payload)
             with patch.object(hub, "build_opener", return_value=op), self.assertRaises(hub.SkillHubError):
                 hub.read_json(hub.API + "demo/files")
 

@@ -2,12 +2,11 @@
 
 All JSON fields emitted here are this tool's schema, not a host or marketplace API.
 Explicit public GitHub and SkillHub sources; no automatic source guessing.
-Running this script reads the local directory argument. Use-time checks do not
-run it unless this session already allowed a local comparison.
 """
 from __future__ import annotations
 
 import argparse
+import contextvars
 import datetime as dt
 import difflib
 import hashlib
@@ -15,16 +14,25 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
-VERSION = "0.2.1"
+VERSION = "0.3.0-beta.1"
 MAX_FILES = 2000
 MAX_BYTES = 64 * 1024 * 1024
 MAX_FILE_BYTES = 20 * 1024 * 1024
 IGNORED_DIRS = {".git", "__pycache__"}
+GIT_PATH = None  # Set to a verified absolute executable by the secure launcher.
+GIT_SHA256 = None
+GIT_TOTAL_SECONDS = 120
+GIT_STORAGE_BYTES = 256 * 1024 * 1024
+GIT_OUTPUT_BYTES = MAX_FILE_BYTES + 1024 * 1024
+_GIT_DEADLINE = contextvars.ContextVar("skill_git_deadline", default=None)
 
 
 class CheckError(Exception):
@@ -97,16 +105,23 @@ def validate_tree(files):
         seen.add(name.casefold())
 
 
-def read_local(root):
+def read_local(root, *, deadline=None):
     # Resolve an explicitly selected root once, supporting host compatibility links.
     # Nested links/junctions are refused rather than followed into other data.
     root = Path(root).resolve(strict=True)
     if not root.is_dir():
         raise CheckError("Skill 路径不是目录")
-    files, ignored, total = {}, [], 0
+    files, ignored, total, entries_seen = {}, [], 0, 0
+    def budget():
+        if deadline is not None and time.monotonic() >= deadline:
+            raise CheckError("本地核验超过本次时间预算；未完成检查")
     def walk_error(error):
         raise CheckError("本地目录读取失败；未完成比较") from error
     for folder, dirs, names in os.walk(root, followlinks=False, onerror=walk_error):
+        budget()
+        entries_seen += len(dirs) + len(names)
+        if entries_seen > MAX_FILES * 2:
+            raise CheckError("本地目录条目超出检查预算")
         for name in list(dirs):
             if name in IGNORED_DIRS:
                 ignored.append((Path(folder) / name).relative_to(root).as_posix())
@@ -123,7 +138,19 @@ def read_local(root):
             total += info.st_size
             if total > MAX_BYTES or len(files) >= MAX_FILES:
                 raise CheckError("Skill 超出本版文件数量或总大小限制")
-            data = p.read_bytes()
+            chunks = []
+            size = 0
+            with p.open("rb") as stream:
+                while True:
+                    budget()
+                    part = stream.read(65536)
+                    if not part:
+                        break
+                    size += len(part)
+                    if size > info.st_size or size > MAX_FILE_BYTES:
+                        raise CheckError("检查期间文件增长；未完成检查")
+                    chunks.append(part)
+            data = b"".join(chunks)
             if p.stat().st_mtime_ns != info.st_mtime_ns or len(data) != info.st_size:
                 raise CheckError("检查期间本地文件变化，请稍后重试")
             files[p.relative_to(root).as_posix()] = data
@@ -133,15 +160,104 @@ def read_local(root):
 
 def git_env():
     # Do not inherit user repository routing, credential helpers, hooks or aliases.
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
-    env.update(GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    allowed = {"SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR"}
+    env = {k: v for k, v in os.environ.items() if k.upper() in allowed}
+    executable = Path(GIT_PATH or shutil.which("git") or "")
+    if not executable.is_absolute() or not executable.is_file():
+        raise CheckError("未找到已核验的 Git 可执行文件")
+    env["PATH"] = str(executable.parent)
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+               GIT_TEMPLATE_DIR="", GIT_LFS_SKIP_SMUDGE="1", LC_ALL="C")
     return env
+
+
+def directory_bytes(root, limit):
+    total, entries = 0, 0
+    for folder, dirs, names in os.walk(root, followlinks=False):
+        entries += len(dirs) + len(names)
+        if entries > 20000:
+            raise CheckError("Git 临时目录条目超出预算")
+        for name in names:
+            try:
+                total += (Path(folder) / name).stat().st_size
+            except FileNotFoundError:
+                continue  # Git may rename temporary packs while being observed.
+            if total > limit:
+                raise CheckError("Git 临时存储超过预算；检查已停止")
+    return total
+
+
+def stop_process(process):
+    # Kill descendants too, since fetch starts transport/index-pack children.
+    if os.name == "nt":
+        system = os.environ.get("SystemRoot", r"C:\Windows")
+        try:
+            subprocess.run([str(Path(system) / "System32/taskkill.exe"), "/PID", str(process.pid), "/T", "/F"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    else:
+        import signal
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    if process.poll() is None:
+        process.kill()
+    process.wait(timeout=3)
+
+
+def bounded_process(command, repo, env, deadline, *, storage_limit=GIT_STORAGE_BYTES,
+                    output_limit=GIT_OUTPUT_BYTES):
+    if time.monotonic() >= deadline:
+        raise CheckError("Git 检查超过整体时间预算")
+    flags = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
+    process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **flags)
+    chunks = [bytearray(), bytearray()]
+    overflow = threading.Event()
+    def drain(stream, target):
+        try:
+            while True:
+                part = stream.read(65536)
+                if not part:
+                    return
+                if len(target) + len(part) > output_limit:
+                    overflow.set()
+                    return
+                target.extend(part)
+        finally:
+            stream.close()
+    readers = [threading.Thread(target=drain, args=(stream, target), daemon=True)
+               for stream, target in zip((process.stdout, process.stderr), chunks)]
+    for reader in readers:
+        reader.start()
+    try:
+        while True:
+            if overflow.is_set():
+                raise CheckError("Git 输出超过预算；检查已停止")
+            if time.monotonic() >= deadline:
+                raise CheckError("Git 检查超过整体时间预算；检查已停止")
+            directory_bytes(repo, storage_limit)
+            if process.poll() is not None and not any(r.is_alive() for r in readers):
+                break
+            time.sleep(0.05)
+        return subprocess.CompletedProcess(command, process.returncode, bytes(chunks[0]), bytes(chunks[1]))
+    finally:
+        if process.poll() is None or any(r.is_alive() for r in readers):
+            stop_process(process)
+        for reader in readers:
+            reader.join(timeout=1)
 
 
 def git(repo, *args, ok_codes=(0,)):
     try:
-        result = subprocess.run(["git", "-c", "credential.helper=", "-c", "core.hooksPath=" + str(repo / "disabled-hooks"),
-                                 "-C", str(repo), *args], env=git_env(), capture_output=True, timeout=90)
+        executable = Path(GIT_PATH or shutil.which("git") or "").resolve(strict=True)
+        if GIT_SHA256 and hashlib.sha256(executable.read_bytes()).hexdigest() != GIT_SHA256:
+            raise CheckError("Git 内容已变化；请重新审核接入配置")
+        deadline = min(_GIT_DEADLINE.get() or float("inf"), time.monotonic() + 90)
+        result = bounded_process([str(executable), "-c", "credential.helper=", "-c", "http.followRedirects=false",
+                                  "-c", "core.hooksPath=" + str(repo / "disabled-hooks"),
+                                  "-c", "gc.auto=0", "-C", str(repo), *args], repo, git_env(), deadline)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise CheckError("Git 不可用或请求超时；未完成检查") from error
     if result.returncode not in ok_codes:
@@ -176,11 +292,19 @@ def read_git_tree(repo, commit, subdir):
 
 
 def fetch_source(url, ref, subdir, baseline):
+    token = _GIT_DEADLINE.set(time.monotonic() + GIT_TOTAL_SECONDS)
+    try:
+        return _fetch_source(url, ref, subdir, baseline)
+    finally:
+        _GIT_DEADLINE.reset(token)
+
+
+def _fetch_source(url, ref, subdir, baseline):
     """Fresh bare repo, explicit source, no checkout or execution of remote files."""
     with tempfile.TemporaryDirectory(prefix="skill-update-check-") as temp:
         repo = Path(temp)
         git(repo, "init", "--bare")
-        git(repo, "fetch", "--no-tags", url, ref)
+        git(repo, "fetch", "--no-tags", "--no-recurse-submodules", url, ref)
         target = git(repo, "rev-parse", "--verify", "FETCH_HEAD^{commit}").stdout.decode().strip()
         current = read_git_tree(repo, target, subdir)
         old, ancestor = None, None
@@ -188,7 +312,7 @@ def fetch_source(url, ref, subdir, baseline):
             # Full history of the selected ref normally contains the baseline.
             found = git(repo, "cat-file", "-e", baseline + "^{commit}", ok_codes=(0, 1, 128))
             if found.returncode:
-                git(repo, "fetch", "--no-tags", url, baseline)
+                git(repo, "fetch", "--no-tags", "--no-recurse-submodules", url, baseline)
             old = read_git_tree(repo, baseline, subdir)
             ancestor = git(repo, "merge-base", "--is-ancestor", baseline, target, ok_codes=(0, 1)).returncode == 0
         return {"commit": target, "files": current, "baseline_files": old, "baseline_is_ancestor": ancestor}
@@ -227,14 +351,14 @@ def declared_version(files):
 def base_report(local):
     return {"schema_version": 1, "tool_version": VERSION,
             "checked_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
-            "skill": Path(local).name, "mode": "manual_read_only", "status": "source_unknown",
+            "skill": Path(local).name if local else None, "mode": "manual_read_only", "status": "source_unknown",
             "message": "来源待确认；未联网检查", "source": None, "source_confirmed": False,
             "local_declared_version": None, "target_version": None,
             "target_version_status": "unknown",
             "baseline_kind": None, "baseline_commit": None, "target_commit": None,
             "upstream_changes": None, "local_changes_from_baseline": None, "local_vs_target": None,
             "usage_frequency": "未知：本版不采集使用记录", "versions_behind": "未知：不将提交数当版本数",
-            "automatic_reminders": "本版不提供", "updates_performed": False,
+            "automatic_reminders": "独立检查器不自动提醒；需另行接入并验证Codex提醒流程", "updates_performed": False,
             "advice": "先核验安装来源；不要按同名结果认定新版"}
 
 
@@ -304,8 +428,81 @@ def public_diff(before, after):
     return "".join(lines)
 
 
+def check_public(args, fetcher=fetch_source):
+    """Compare public snapshots without opening any installed Skill directory."""
+    if args.skill_dir:
+        raise CheckError("--public-only 不接受本机目录；本机比较请单独明确执行")
+    report = base_report(None)
+    report.update(mode="public_only", local_compared=False,
+                  advice="未与本机比较；不能判断本机安装状态")
+    if not args.source_confirmed and not args.compare_only:
+        return report
+    if args.skillhub_slug:
+        import skillhub_source as hub
+        try:
+            snap = hub.fetch_source(args.skillhub_slug, args.target_version, args.baseline_version)
+            current = hub.hashes(snap["files"])
+            before = hub.hashes(snap["baseline_files"]) if snap["baseline_files"] is not None else None
+            delta = hub.delta(before, current) if before is not None else None
+            forward = snap["forward"]
+            report.update(skill=args.skillhub_slug, source=snap["source"],
+                          target_version=snap["version"], target_version_status="skillhub_public_version",
+                          baseline_version=args.baseline_version,
+                          upstream_changelog=snap["changelog"], warnings=snap["warnings"],
+                          ignored_target_files=snap.get("ignored_target_files", []),
+                          ignored_baseline_files=snap.get("ignored_baseline_files", []),
+                          version_evidence_scope="此次 SkillHub 公开版本记录及固定清单；不保证包含撤回或未公开版本",
+                          comparison_method="SkillHub 公开清单 SHA256；未读取本机 Skill")
+            if args.show_upstream_diff and before is not None:
+                report["upstream_diff"], warnings = hub.source_text_diff(snap, args.baseline_version)
+                report["warnings"] += warnings
+        except hub.SkillHubError as error:
+            raise CheckError(str(error)) from None
+    elif args.repo:
+        url, ref, subdir = github_url(args.repo), source_ref(args.ref), skill_subdir(args.subdir)
+        if args.baseline and not re.fullmatch(r"[0-9a-fA-F]{40}", args.baseline):
+            raise CheckError("baseline 必须是有证据的完整 40 位提交 SHA")
+        snap = fetcher(url, ref, subdir, args.baseline)
+        current = fingerprint(snap["files"])
+        before = fingerprint(snap["baseline_files"]) if snap["baseline_files"] is not None else None
+        delta = compare(snap["baseline_files"], snap["files"]) if before is not None else None
+        forward = snap["baseline_is_ancestor"]
+        version, version_status = version_info(snap["files"])
+        if ref.startswith("refs/tags/"):
+            version, version_status = ref[len("refs/tags/"):], "explicit_tag"
+        report.update(skill=subdir if subdir != "." else url.rsplit("/", 1)[-1],
+                      source=url, ref=ref, subdir=subdir, target_commit=snap["commit"],
+                      baseline_commit=args.baseline, target_version=version,
+                      target_version_status=version_status,
+                      comparison_method="GitHub 公开内容；文本忽略 BOM/CRLF；未读取本机 Skill")
+        if args.show_upstream_diff and before is not None:
+            report["upstream_diff"] = public_diff(snap["baseline_files"], snap["files"])
+    else:
+        return report
+    report.update(source_confirmed=args.source_confirmed, upstream_changes=delta,
+                  baseline_kind=args.baseline_kind if before is not None else None,
+                  target_content_id=hashlib.sha256(json.dumps(current, sort_keys=True).encode()).hexdigest())
+    if not args.source_confirmed:
+        status, message = "comparison_only", "仅比较公开来源；未确认来源关系，不能认定更新"
+    elif before is None:
+        status, message = "baseline_unknown", "已记录公开快照；缺少历史基线，不能判定更新方向"
+    elif forward is not True:
+        status, message = "history_diverged", "目标不是已核验的后续来源；可能回退或分叉"
+    elif changed(delta):
+        status, message = "upstream_changed", "公开来源相对基线有变化；不代表本机落后，也不证明改进"
+    else:
+        status, message = "upstream_unchanged", "公开来源相对基线未变；未与本机比较"
+    report.update(status=status, message=message)
+    return report
+
+
 def check(args, fetcher=fetch_source):
+    if args.public_only:
+        return check_public(args, fetcher)
+    if not args.skill_dir:
+        raise CheckError("默认请使用 --public-only；本机比较需要明确给出已获授权的目录")
     report = base_report(args.skill_dir)
+    report["local_compared"] = True
     local, ignored = read_local(args.skill_dir)
     report.update(local_declared_version=declared_version(local), ignored_local_directories=ignored)
     if args.skillhub_slug:
@@ -323,6 +520,7 @@ def check(args, fetcher=fetch_source):
     if local != again or ignored != ignored_again:
         raise CheckError("网络检查期间本地文件变化；未输出可能过期的结论，请重试")
     report.update(source=url, source_confirmed=args.source_confirmed, ref=ref, subdir=subdir,
+                  target_content_id=hashlib.sha256(json.dumps(fingerprint(snapshot["files"]), sort_keys=True).encode()).hexdigest(),
                   comparison_method="GitHub 文件内容比较；UTF-8 文本忽略 BOM 与 CRLF 差异",
                   target_commit=snapshot["commit"], baseline_commit=args.baseline,
                   baseline_kind=args.baseline_kind if args.baseline else None)
@@ -351,6 +549,7 @@ def check_skillhub(args, report, local, ignored):
         report.update(assess(result, confirmed=args.source_confirmed, has_baseline=before is not None,
                              forward=snapshot["forward"], marketplace=True))
         report.update(source=snapshot["source"], source_confirmed=args.source_confirmed,
+                      target_content_id=hashlib.sha256(json.dumps(target, sort_keys=True).encode()).hexdigest(),
                       baseline_version=args.baseline_version,
                       baseline_kind=args.baseline_kind if args.baseline_version else None,
                       comparison_method="SkillHub 公开文件清单 SHA256 与本地原始字节；换行/BOM 差异也计入",
@@ -410,8 +609,9 @@ def markdown(report):
 
 
 def parser():
-    p = argparse.ArgumentParser(description="Skill 更新检查 0.2.1：只读比较本次已允许的本地目录与公开 GitHub 或 SkillHub 来源。不猜测同名来源，不安装、不覆盖。")
-    p.add_argument("skill_dir", help="本次会话已明确允许读取的本地 Skill 目录；未允许时不要运行")
+    p = argparse.ArgumentParser(description="Skill 更新检查 0.3.0-beta.1：公开来源或明确授权的本机比较。", allow_abbrev=False)
+    p.add_argument("skill_dir", nargs="?", help="当次已获授权的本机 Skill 目录；不保存读取授权")
+    p.add_argument("--public-only", action="store_true", help="只查公开来源，不读取本机 Skill")
     sources = p.add_mutually_exclusive_group()
     sources.add_argument("--repo", help="公开 GitHub HTTPS 仓库 URL")
     sources.add_argument("--skillhub-slug", help="经核实的 SkillHub 公开来源 slug，不按同名推断来源")
@@ -446,6 +646,10 @@ def main(argv=None):
     except (CheckError, OSError, UnicodeError, ValueError) as error:
         message = str(error) if isinstance(error, CheckError) else "本地文件或来源无法读取；未完成检查"
         report = base_report(args.skill_dir)
+        if args.public_only:
+            report.update(mode="public_only", local_compared=False)
+        else:
+            report.update(local_compared=False)
         report.update(status="check_failed", message=message, advice="解决读取或来源问题后重试；失败不等于没有更新")
         print(json.dumps(report, ensure_ascii=False, indent=2) if args.format == "json" else markdown(report))
         return 2
